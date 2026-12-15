@@ -47,13 +47,16 @@
 
 > Sponsored placements. Metaso and Swiftproxy are paid sponsors of OpenCreator.
 
-### MiniMax H3 Video Generation API — Metaso
+### Video Generation API | Metaso
 
 <a href="https://metaso.cn/minimax-h3/?s=opcre" target="_blank">
-  <img src="./docs/images/sponsors/metaso-logo.png" alt="Metaso — MiniMax H3" width="280" />
+  <img src="./docs/images/sponsors/metaso-logo.png" alt="Metaso — Video Generation API" width="280" />
 </a>
 
-**[MiniMax H3 Video Generation API by Metaso](https://metaso.cn/minimax-h3/?s=opcre)** — high-performance video generation at **¥0.01/s for 768P** and **¥0.016/s for 1080P**, backed by 8,000 GPUs. Generate up to 30-second videos with an OpenAI-compatible API and ComfyUI support—cheaper than self-hosting. [Sign up via our partner link](https://metaso.cn/minimax-h3/?s=opcre) for bonus credits and exclusive discounts.
+- **MiniMax H3**: Video generation from **¥0.01/s**, backed by 8,000 GPUs — **768P from ¥0.01/s**, **1080P from ¥0.016/s**. Generate up to 30-second videos directly with an OpenAI-compatible API and ComfyUI support—cheaper than self-hosting.
+- **HappyWan**: Limited-time discount — **42% off**!
+
+[Sign up via our partner link](https://metaso.cn/minimax-h3/?s=opcre) for bonus credits and exclusive discounts.
 
 ---
 
@@ -367,6 +370,14 @@ pnpm web:dev
 
 Open `http://127.0.0.1:19861/`. The development server starts the local daemon on demand and injects a temporary Runtime token through a same-origin proxy, so no connection token needs to be copied manually.
 
+For a deterministic restart that keeps the same local history, use:
+
+```bash
+pnpm web:restart
+```
+
+The local Web workflow always uses `~/.opencreator`, including the existing `data/app.sqlite`. It only stops the OpenCreator Web process listening on `127.0.0.1:19861` before starting it again; it does not delete or recreate the local data directory.
+
 To connect the Web development server to a specific OpenCreator Gateway, run either command from the repository root or `apps/web`:
 
 ```bash
@@ -586,9 +597,11 @@ See the [user guide and troubleshooting reference](./docs/opencreator-user-guide
 
 | Command | Purpose |
 | --- | --- |
-| `pnpm web:dev` | Start Web and launch the local daemon on demand |
+| `pnpm web:dev` | Start Web with the persistent local home and launch the local daemon on demand |
+| `pnpm web:restart` | Restart the persistent local Web workflow without changing its data home |
+| `pnpm dev:local` | Start the persistent local Web workflow |
 | `pnpm dev:test` | Start Web with the test Gateway and an isolated local home |
-| `pnpm dev:production` | Start Web with the production Gateway |
+| `pnpm dev:production` | Start Web with the production Gateway and the development local home |
 | `pnpm daemon:dev` | Start the daemon only |
 | `pnpm desktop:dev` | Build dependencies and start Electron in development mode |
 | `pnpm test` | Run workspace unit and integration tests |

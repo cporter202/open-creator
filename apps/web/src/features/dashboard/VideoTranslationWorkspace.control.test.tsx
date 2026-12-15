@@ -19,6 +19,44 @@ import { LanguageSwitchControls } from '../../test/LanguageSwitchControls.js';
 import { normalizePageIssue } from '../issues/page-issue-state.js';
 
 describe('VideoTranslationWorkspace task controls', () => {
+  it('uses the uploaded source language, allows correction and resets only the source when changing files', async () => {
+    let current = job({ status: 'draft', revision: 0, templateVersion: 2, stages: [],
+      state: { sourceUrl: '', sourceLanguage: 'auto', targetLanguage: 'en' } });
+    const applyAction = vi.fn(async (_id: string, request: { input: { patch: Record<string, CreatorJson> } }) => {
+      current = { ...current, revision: current.revision + 1, state: { ...current.state, ...request.input.patch } };
+      return { job: current };
+    });
+    const uploadSourceVideo = vi.fn(async (_id: string, { file }: { file: File }) => {
+      const artifact = { ...subtitleArtifact(1, ''), id: file.name, kind: 'source_video',
+        metadata: { fileName: file.name, size: file.size, source: 'local-upload' } };
+      current = { ...current, revision: current.revision + 1, artifacts: [artifact],
+        state: { ...current.state, sourceArtifactId: file.name, sourceType: 'file', sourceFileName: file.name,
+          sourceLanguage: current.state.sourceLanguage === 'auto' ? file.name === 'first.mp4' ? 'en' : 'ja' : current.state.sourceLanguage! } };
+      return { job: current, artifact };
+    });
+    render(<LanguageProvider initialPreference="zh-CN"><CreatorSessionProvider initialJob={current}
+      service={{ applyAction, uploadSourceVideo, runAgentTurn: vi.fn() } as never}>
+      <VideoTranslationWorkspace embedded onBack={vi.fn()} />
+    </CreatorSessionProvider></LanguageProvider>);
+    const settings = screen.getByRole('button', { name: '翻译设置' });
+    const upload = (name: string) => fireEvent.change(screen.getByLabelText('上传视频、音频或 SRT 字幕'), {
+      target: { files: [new File(['video'], name, { type: 'video/mp4' })] }
+    });
+    upload('first.mp4');
+    expect(settings).toHaveTextContent('识别中 → English');
+    await waitFor(() => expect(settings).toHaveTextContent('English → English'));
+    expect(screen.getByText(/请确认是否需要更换目标语言/)).toBeVisible();
+    fireEvent.click(settings);
+    changeControl(screen.getByRole('combobox', { name: '源语言' }), { target: { value: 'fr' } });
+    expect(settings).toHaveTextContent('Français → English');
+    fireEvent.click(settings);
+    fireEvent.click(screen.getByRole('button', { name: '移除当前来源' }));
+    expect(settings).toHaveTextContent('自动识别 → English');
+    upload('second.mp4');
+    await waitFor(() => expect(settings).toHaveTextContent('日本語 → English'));
+    expect(uploadSourceVideo).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps the translation workspace visible around a failed task', async () => {
     const failed = job({ status: 'failed', revision: 1, state: {
       currentStep: 0, furthestStep: 0, workspacePhase: 'result'
@@ -265,6 +303,28 @@ describe('VideoTranslationWorkspace task controls', () => {
     expect(screen.getByRole('link', { name: 'Third-party Components' }).getAttribute('href')).toContain('tab=local-components');
   });
 
+  it.each([
+    ['zh-CN', '无法读取源视频', '字幕阶段无法访问项目中的源视频文件。', '请重试当前阶段；若仍失败，请重新选择源视频文件。'],
+    ['en-US', 'Unable to read the source video', 'The subtitle stage could not access the source video file in this project.', 'Retry this stage. If it still fails, select the source video file again.'],
+    ['sv-SE', 'Det gick inte att läsa källvideon', 'Undertextsteget kunde inte komma åt källvideofilen i projektet.', 'Försök med steget igen. Om det fortfarande misslyckas, välj källvideofilen på nytt.']
+  ] as const)('explains a source artifact path error in %s', async (language, title, reason, nextStep) => {
+    const failed = job({ status: 'failed', revision: 1, state: {
+      sourceType: 'file', sourceUrl: '', workspacePhase: 'result'
+    }, stages: [{
+      ...stage({ id: 'subtitle_path_failure', status: 'failed', dispatchStatus: 'finished', progress: { phase: 'failed', workflow: true } }),
+      errorCode: 'creator_artifact_path_escape', errorMessage: 'Artifact source-video escaped the Job root'
+    }] });
+    render(<LanguageProvider initialPreference={language}><CreatorSessionProvider initialJob={failed}
+      service={{ applyAction: vi.fn(), runAgentTurn: vi.fn() } as never}>
+      <VideoTranslationWorkspace embedded onBack={vi.fn()} />
+    </CreatorSessionProvider></LanguageProvider>);
+
+    const notice = await screen.findByRole('alert');
+    expect(notice).toHaveTextContent(title);
+    expect(notice).toHaveTextContent(reason);
+    expect(notice).toHaveTextContent(nextStep);
+  });
+
   it('does not offer proxy settings for an unrelated file-source failure', async () => {
     const failed = job({ status: 'failed', revision: 1, state: {
       sourceType: 'file', sourceUrl: '', workspacePhase: 'result'
@@ -328,6 +388,58 @@ describe('VideoTranslationWorkspace task controls', () => {
     expect(settings.getAttribute('href')).toContain('tab=general');
   });
 
+  it.each([
+    ['zh-CN', '需要平台登录验证', '视频平台触发了人机验证或要求登录', 'YouTube 需要登录验证，请在平台连接中连接或重新连接 YouTube，然后重试字幕翻译', '检查平台连接'],
+    ['en-US', 'Platform sign-in required', 'The video platform requested sign-in or bot verification', 'YouTube requires sign-in verification. Connect or reconnect YouTube in Platform connections, then retry subtitle translation.', 'Check platform connections'],
+    ['sv-SE', 'Plattformsinloggning krävs', 'Videoplattformen krävde inloggning eller botverifiering', 'YouTube kräver inloggningsverifiering. Anslut eller återanslut YouTube under Plattformsanslutningar och försök översätta undertexterna igen.', 'Kontrollera plattformsanslutningar']
+  ] as const)('guides %s users to Platform connections for YouTube bot-check sign-in failures', async (language, title, reason, stageReason, action) => {
+    for (const [errorCode, errorMessage] of [
+      ['platform_caption_access_failed', 'downloadYouTubeSubtitle: yt-dlp subtitle metadata error: ERROR: [youtube] 9tDkkKDQWlg: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies'],
+      ['login_required', 'yt-dlp reports that platform login or fresh cookies are required.']
+    ] as const) {
+      const failed = job({ status: 'failed', revision: 1, state: { workspacePhase: 'result' }, stages: [{
+        ...stage({ id: `signin_${errorCode}`, status: 'failed', dispatchStatus: 'finished', progress: { phase: 'failed', workflow: true } }),
+        errorCode, errorMessage
+      }] });
+      const view = render(<LanguageProvider initialPreference={language}><CreatorSessionProvider initialJob={failed}
+        service={{ applyAction: vi.fn(), runAgentTurn: vi.fn() } as never}>
+        <VideoTranslationWorkspace embedded onBack={vi.fn()} />
+      </CreatorSessionProvider></LanguageProvider>);
+
+      expect(await screen.findByText(title, { selector: '.creator-collaboration-context strong' })).toBeVisible();
+      expect(screen.getByRole('alert')).toHaveTextContent(title);
+      expect(screen.getByRole('alert')).toHaveTextContent(reason);
+      if (errorCode === 'platform_caption_access_failed') {
+        expect(document.querySelector('.creator-collaboration-stage')).toHaveTextContent(stageReason);
+      }
+      const settings = screen.getByRole('link', { name: action });
+      expect(settings.getAttribute('href')).toContain('tab=platform-connections');
+      expect(settings.getAttribute('href')).toContain('returnPath=');
+      view.unmount();
+    }
+  });
+
+  it('keeps an embedded running job in the workbench unless forceComposer is set', async () => {
+    const running = job({ status: 'running', revision: 1, stages: [{
+      ...stage({ id: 'subtitle_active', status: 'running', dispatchStatus: 'claimed', progress: { phase: 'reading_platform_captions', percent: 5, workflow: true } })
+    }] });
+    const standalone = render(<LanguageProvider initialPreference="zh-CN"><CreatorSessionProvider initialJob={running}
+      service={{ applyAction: vi.fn(), runAgentTurn: vi.fn() } as never}>
+      <VideoTranslationWorkspace embedded onBack={vi.fn()} />
+    </CreatorSessionProvider></LanguageProvider>);
+
+    expect(await waitFor(() => document.querySelector('.video-translation-page'))).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '开始翻译' })).not.toBeInTheDocument();
+    standalone.unmount();
+
+    render(<LanguageProvider initialPreference="zh-CN"><CreatorSessionProvider initialJob={running}
+      service={{ applyAction: vi.fn(), runAgentTurn: vi.fn() } as never}>
+      <VideoTranslationWorkspace embedded forceComposer onBack={vi.fn()} />
+    </CreatorSessionProvider></LanguageProvider>);
+
+    expect(await screen.findByRole('button', { name: '开始翻译' })).toBeVisible();
+  });
+
   it('keeps embedded video, subtitle and URL sources mutually exclusive and clears them before choosing another', async () => {
     let current = job({ status: 'draft', revision: 0, stages: [], state: { sourceUrl: '' } });
     const applyAction = vi.fn(async (_id: string, request: { action: string; input: Record<string, CreatorJson> }) => {
@@ -357,10 +469,29 @@ describe('VideoTranslationWorkspace task controls', () => {
       }
       return { job: current };
     });
+    const uploadSourceVideo = vi.fn(async (_id: string, input: { file: File }) => {
+      const artifact = {
+        ...sourceVideoArtifact(1),
+        id: 'embedded-source-video',
+        metadata: {
+          source: 'local-upload',
+          fileName: input.file.name,
+          size: input.file.size,
+          lastModified: input.file.lastModified
+        }
+      };
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        artifacts: [...current.artifacts, artifact],
+        state: { ...current.state, sourceType: 'file', sourceArtifactId: artifact.id, sourceFileName: input.file.name }
+      };
+      return { job: current };
+    });
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:embedded-video') });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
     render(<LanguageProvider initialPreference="zh-CN"><CreatorSessionProvider initialJob={current}
-      service={{ applyAction, runAgentTurn: vi.fn() } as never}>
+      service={{ applyAction, uploadSourceVideo, runAgentTurn: vi.fn() } as never}>
       <VideoTranslationWorkspace embedded onBack={vi.fn()} />
     </CreatorSessionProvider></LanguageProvider>);
 
@@ -381,9 +512,10 @@ describe('VideoTranslationWorkspace task controls', () => {
     expect(upload).toBeEnabled();
 
     changeControl(upload, { target: { files: [new File(['video'], 'lesson.mp4', { type: 'video/mp4' })] } });
-    expect(url).toBeDisabled();
+    await waitFor(() => expect(url).toBeDisabled());
+    expect(uploadSourceVideo).toHaveBeenCalledTimes(1);
     expect(screen.queryByLabelText('上传视频、音频或 SRT 字幕')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('本地视频预览')).toHaveAttribute('src', 'blob:embedded-video');
+    expect(await screen.findByLabelText('本地视频预览')).toHaveAttribute('src', 'blob:embedded-video');
     fireEvent.click(screen.getByRole('button', { name: '移除当前来源' }));
     expect(url).toBeEnabled();
     upload = screen.getByLabelText('上传视频、音频或 SRT 字幕');
@@ -480,7 +612,7 @@ describe('VideoTranslationWorkspace task controls', () => {
     expect(within(panel).getByRole('switch', { name: '导入已有字幕' })).toBeEnabled();
     expect(within(panel).getAllByRole('tab')).toHaveLength(4);
     fireEvent.click(within(panel).getByRole('tab', { name: '字幕样式' }));
-    expect(within(panel).getByRole('switch', { name: '双语字幕' })).not.toBeChecked();
+    expect(within(within(panel).getByRole('group', { name: '成片字幕' })).getByRole('button', { name: '单语' })).toHaveAttribute('aria-pressed', 'true');
     fireEvent.click(within(panel).getByRole('button', { name: '自定义样式' }));
     expect(screen.getByRole('combobox', { name: '字幕字体' })).toHaveValue('serif');
     expect(screen.getByRole('combobox', { name: '字幕大小' })).toHaveValue('large');
@@ -489,7 +621,8 @@ describe('VideoTranslationWorkspace task controls', () => {
     expect(within(panel).getByRole('switch', { name: '启用配音' })).not.toBeChecked();
     fireEvent.click(within(panel).getByRole('tab', { name: '视频输出' }));
     expect(within(panel).getByRole('radiogroup', { name: '输出画幅' })).toBeVisible();
-    await waitFor(() => expect(current.state.composeVideo).toBe(false));
+    expect(current.state.composeVideo).toBe(true);
+    expect(applyAction).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: '重新翻译字幕' })).not.toBeInTheDocument();
     fireEvent.click(within(panel).getByRole('tab', { name: '任务设置' }));
     changeControl(within(panel).getByRole('combobox', { name: '翻译为' }), { target: { value: 'de' } });
@@ -663,8 +796,9 @@ describe('VideoTranslationWorkspace task controls', () => {
     fireEvent.click(screen.getByRole('button', { name: setting === 'bilingual' ? '字幕样式' : '任务设置' }));
     const panel = screen.getByRole('complementary', { name: setting === 'bilingual' ? '字幕样式' : '任务设置' });
     if (setting === 'bilingual') {
-      fireEvent.click(within(panel).getByRole('switch', { name: '双语字幕' }));
+      fireEvent.click(within(within(panel).getByRole('group', { name: '成片字幕' })).getByRole('button', { name: '单语' }));
       await waitFor(() => expect(current.state.bilingual).toBe(false));
+      expect(current.state.embedSubtitles).toBe(true);
     } else {
       changeControl(within(panel).getByRole('combobox', { name: '翻译为' }), { target: { value: 'ja' } });
       await waitFor(() => expect(current.state.targetLanguage).toBe('ja'));
@@ -1264,7 +1398,7 @@ describe('VideoTranslationWorkspace task controls', () => {
       await waitFor(() => expect(applyAction).toHaveBeenCalledWith('job_control', expect.objectContaining({
         action: 'run-stage', input: { stageId: 'prepare-source-video', inputResultVersion: 1 }
       })));
-      expect(preflight).toHaveBeenCalledWith('job_control', 'prepare-source-video', { inputResultVersion: 1 });
+      expect(preflight).toHaveBeenCalledWith('job_control', 'prepare-source-video', { inputResultVersion: 1, launch: true });
       expect(screen.getByRole('button', { name: /正在准备/ })).toBeDisabled();
       expect(screen.getByRole('textbox', { name: '横屏字幕 1' })).toHaveValue('尚未保存的修改');
       const video = sourceVideoArtifact(1);
@@ -1777,9 +1911,11 @@ describe('VideoTranslationWorkspace task controls', () => {
     const targetOptions = within(selectListbox(targetSelect)).getAllByRole('option');
     const targetValues = targetOptions.map(option => option.getAttribute('data-value'));
 
-    expect(sourceOptions).toHaveLength(123);
+    expect(sourceOptions).toHaveLength(124);
     const sourceValues = sourceOptions.map(option => option.getAttribute('data-value'));
-    expect(new Set(sourceValues).size).toBe(123);
+    expect(new Set(sourceValues).size).toBe(124);
+    expect(sourceValues[0]).toBe('auto');
+    expect(targetValues).not.toContain('auto');
     expect(sourceValues).not.toContain('pinyin');
     expect(sourceValues).toEqual(expect.arrayContaining(['yue', 'si', 'bo', 'am', 'ml', 'kn', 'or', 'ka', 'hy', 'nn', 'om']));
     for (const [name, value] of [
@@ -1811,7 +1947,7 @@ describe('VideoTranslationWorkspace task controls', () => {
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索选项' }), { target: { value: '' } });
     changeControl(sourceSelect, { target: { value: 'bo' } });
     expect(sourceSelect).toHaveValue('bo');
-    expect(within(selectListbox(sourceSelect)).getAllByRole('option')).toHaveLength(123);
+    expect(within(selectListbox(sourceSelect)).getAllByRole('option')).toHaveLength(124);
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索选项' }), { target: { value: 'pinyin' } });
     expect(sourceSelect).toHaveValue('bo');
     expect(within(selectListbox(sourceSelect)).queryByRole('option', { name: '拼音' })).not.toBeInTheDocument();
@@ -2207,12 +2343,15 @@ describe('VideoTranslationWorkspace task controls', () => {
       };
     });
 
+    let session!: ReturnType<typeof useCreatorSession>;
+    function Capture() { session = useCreatorSession(); return null; }
     render(
       <LanguageProvider initialPreference="zh-CN">
         <CreatorSessionProvider
           initialJob={currentJob}
           service={{ applyAction, runAgentTurn: vi.fn() } as never}
         >
+          <Capture />
           <VideoTranslationWorkspace onBack={vi.fn()} />
         </CreatorSessionProvider>
       </LanguageProvider>
@@ -2223,15 +2362,10 @@ describe('VideoTranslationWorkspace task controls', () => {
     fireEvent.change(horizontal, { target: { value: '横屏修改后字幕' } });
     expect(horizontal).toHaveValue('横屏修改后字幕');
 
-    await waitFor(() => expect(applyAction).toHaveBeenCalledWith(
-      'job_control',
-      expect.objectContaining({
-        action: 'update-settings',
-        input: expect.objectContaining({
-          patch: expect.objectContaining({ resultTab: 'subtitles' })
-        })
-      })
-    ));
+    expect(applyAction).not.toHaveBeenCalled();
+    currentJob = { ...currentJob, revision: currentJob.revision + 1 };
+    act(() => session.applyRemoteSnapshot(currentJob));
+    expect(session.job.revision).toBe(currentJob.revision);
     expect(screen.getByRole('textbox', { name: '横屏字幕 1' })).toHaveValue('横屏修改后字幕');
     expect(screen.getByText(/等待自动保存/)).toBeVisible();
 
@@ -2246,7 +2380,7 @@ describe('VideoTranslationWorkspace task controls', () => {
           cues: [expect.objectContaining({ text: '横屏修改后字幕' })]
         })
       })
-    ));
+    ), { timeout: 1500 });
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '历史版本' })).toBeInTheDocument();
       expect(screen.getByRole('heading', { name: '视频翻译', level: 2 })).toBeVisible();
@@ -2317,7 +2451,8 @@ describe('VideoTranslationWorkspace task controls', () => {
     expect(screen.getByRole('tab', { name: '配音' })).toBeVisible();
     expect(screen.queryByRole('tab', { name: '字幕' })).not.toBeInTheDocument();
     expect(screen.getByRole('complementary', { name: '字幕样式' })).toBeVisible();
-    await waitFor(() => expect(currentJob.state.resultTab).toBe('subtitles'));
+    expect(currentJob.state.resultTab).toBe('settings');
+    expect(applyAction).not.toHaveBeenCalled();
   });
 
   it.each(['queued', 'running', 'canceled', 'interrupted'] as const)(
@@ -2596,6 +2731,144 @@ describe('VideoTranslationWorkspace task controls', () => {
     })));
     expect(within(workspace).queryByText('翻译进行中')).not.toBeInTheDocument();
     expect(within(workspace).queryByText('翻译任务已开始，进度会实时同步到创作动态')).not.toBeInTheDocument();
+  });
+
+  it('supports single, bilingual, and no-subtitles modes across preview, style panel, and localized copies', async () => {
+    const target = subtitleArtifact(1, '译文字幕');
+    const source = textSubtitleArtifact({ id: 'source_sub_v1', kind: 'source_subtitle', version: 1, fileName: 'source.srt', text: 'Source text' });
+    const voice: CreatorArtifact = { ...sourceVideoArtifact(1), id: 'dubbed_audio_v1', kind: 'dubbed_audio' };
+    const initialState = {
+      ...job({ status: 'completed', revision: 1, stages: [] }).state,
+      workspacePhase: 'result',
+      resultVersion: 1,
+      bilingual: true,
+      embedSubtitles: true,
+      dubbing: true,
+      composeVideo: true,
+      ttsProvider: 'openai',
+      ttsModel: 'gpt-4o-mini-tts',
+      voiceCode: 'alloy',
+      voiceName: 'Alloy'
+    };
+    let current = job({
+      status: 'completed',
+      revision: 1,
+      stages: [],
+      artifacts: [target, source, voice],
+      state: initialState
+    });
+    current.state.resultSnapshots = [{
+      version: 1,
+      createdAt: target.createdAt,
+      action: 'run-stage',
+      stageId: 'tts',
+      description: 'Dubbed',
+      artifactRefs: { target_subtitle: [target.id], source_subtitle: [source.id], dubbed_audio: [voice.id] },
+      changedArtifactIds: [voice.id],
+      staleArtifactIds: [],
+      state: initialState
+    }];
+    const applyAction = vi.fn(async (_id: string, request: { action: string; input: { patch?: Record<string, CreatorJson> } }) => {
+      current = { ...current, revision: current.revision + 1, state: { ...current.state, ...request.input.patch } };
+      return { job: current };
+    });
+
+    render(<LanguageProvider initialPreference="zh-CN"><CreatorSessionProvider initialJob={current}
+      service={{ applyAction, runAgentTurn: vi.fn() } as never}>
+      <VideoTranslationWorkspace onBack={vi.fn()} />
+    </CreatorSessionProvider></LanguageProvider>);
+
+    fireEvent.click(screen.getByRole('button', { name: '字幕样式' }));
+    const panel = screen.getByRole('complementary', { name: '字幕样式' });
+    const modeGroup = within(panel).getByRole('group', { name: '成片字幕' });
+    expect(within(modeGroup).getByRole('button', { name: '单语' })).toBeEnabled();
+    expect(within(modeGroup).getByRole('button', { name: '双语' })).toHaveAttribute('aria-pressed', 'true');
+    const noneBtn = within(modeGroup).getByRole('button', { name: '无字幕' });
+    expect(noneBtn).toBeEnabled();
+
+    fireEvent.click(noneBtn);
+    await waitFor(() => expect(current.state.embedSubtitles).toBe(false));
+    expect(within(panel).queryByRole('group', { name: '译文位置' })).not.toBeInTheDocument();
+    expect(within(panel).queryByRole('button', { name: '自定义样式' })).not.toBeInTheDocument();
+    expect(within(panel).getByText('合成视频将仅替换配音音轨，不烧录硬字幕；SRT 字幕文件仍可随时下载。')).toBeVisible();
+
+    fireEvent.click(within(panel).getByRole('button', { name: '合成视频' }));
+    await waitFor(() => expect(applyAction).toHaveBeenCalledWith('job_control', expect.objectContaining({
+      action: 'run-stage',
+      input: { stageId: 'render-horizontal', workflow: true, baseResultVersion: 1, inputResultVersion: 1 }
+    })));
+  });
+
+  it('disables no-subtitles when dubbing is off and resets to embedded subtitles on disabling dubbing', async () => {
+    const target = subtitleArtifact(1, '译文字幕');
+    const initialState = {
+      ...job({ status: 'completed', revision: 1, stages: [] }).state,
+      workspacePhase: 'result',
+      resultVersion: 1,
+      bilingual: true,
+      embedSubtitles: true,
+      dubbing: false,
+      composeVideo: false
+    };
+    let current = job({
+      status: 'completed',
+      revision: 1,
+      stages: [],
+      artifacts: [target],
+      state: initialState
+    });
+    current.state.resultSnapshots = [{
+      version: 1,
+      createdAt: target.createdAt,
+      action: 'run-stage',
+      stageId: 'subtitle',
+      description: 'Subtitles',
+      artifactRefs: { target_subtitle: [target.id] },
+      changedArtifactIds: [target.id],
+      staleArtifactIds: [],
+      state: initialState
+    }];
+    const applyAction = vi.fn(async (_id: string, request: { action: string; input: { patch?: Record<string, CreatorJson> } }) => {
+      current = { ...current, revision: current.revision + 1, state: { ...current.state, ...request.input.patch } };
+      return { job: current };
+    });
+
+    const { unmount } = render(<LanguageProvider initialPreference="zh-CN"><CreatorSessionProvider initialJob={current}
+      service={{ applyAction, runAgentTurn: vi.fn() } as never}>
+      <VideoTranslationWorkspace onBack={vi.fn()} />
+    </CreatorSessionProvider></LanguageProvider>);
+
+    fireEvent.click(screen.getByRole('button', { name: '字幕样式' }));
+    const panel = screen.getByRole('complementary', { name: '字幕样式' });
+    const modeGroup = within(panel).getByRole('group', { name: '成片字幕' });
+    expect(within(modeGroup).getByRole('button', { name: '无字幕' })).toBeDisabled();
+
+    fireEvent.click(within(panel).getByRole('tab', { name: '配音' }));
+    fireEvent.click(within(panel).getByRole('switch', { name: '启用配音' }));
+    fireEvent.click(within(panel).getByRole('tab', { name: '字幕样式' }));
+    fireEvent.click(within(within(panel).getByRole('group', { name: '成片字幕' })).getByRole('button', { name: '无字幕' }));
+    await waitFor(() => expect(current.state.embedSubtitles).toBe(false));
+
+    fireEvent.click(within(panel).getByRole('tab', { name: '配音' }));
+    fireEvent.click(within(panel).getByRole('switch', { name: '启用配音' }));
+    await waitFor(() => expect(current.state.embedSubtitles).toBe(true));
+    unmount();
+
+    for (const [language, styleTab, groupLabel, singleLabel, bilingualLabel, noneLabel] of [
+      ['en-US', 'Subtitle style', 'Video subtitles', 'Single', 'Bilingual', 'None'],
+      ['sv-SE', 'Undertextstil', 'Undertexter i video', 'Enspråkig', 'Tvåspråkig', 'Inga']
+    ] as const) {
+      const view = render(<LanguageProvider initialPreference={language}><CreatorSessionProvider initialJob={current}
+        service={{ applyAction, runAgentTurn: vi.fn() } as never}>
+        <VideoTranslationWorkspace onBack={vi.fn()} />
+      </CreatorSessionProvider></LanguageProvider>);
+      fireEvent.click(screen.getByRole('button', { name: styleTab }));
+      const localizedGroup = screen.getByRole('group', { name: groupLabel });
+      expect(within(localizedGroup).getByRole('button', { name: singleLabel })).toBeVisible();
+      expect(within(localizedGroup).getByRole('button', { name: bilingualLabel })).toBeVisible();
+      expect(within(localizedGroup).getByRole('button', { name: noneLabel })).toBeDisabled();
+      view.unmount();
+    }
   });
 });
 
