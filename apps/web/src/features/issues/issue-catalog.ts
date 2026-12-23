@@ -247,6 +247,32 @@ function localizedIssueSummary(issue: OpenCreatorIssue, localize: LocalizeCopy):
   return localize(entry.zh, entry.en);
 }
 
+const THIRD_PARTY_BYOK_PROVIDERS = new Set([
+  'seedance',
+  'kling',
+  'veo',
+  'aliyun',
+  'minimax',
+  'volcengine'
+]);
+
+export function isCreditsInsufficientError(input: {
+  code?: string | null;
+  publicFacts?: PublicErrorFacts;
+  upstreamCode?: string | null;
+} | null | undefined): boolean {
+  if (!input) return false;
+  const provider = input.publicFacts?.provider?.trim().toLowerCase();
+  if (provider !== undefined && THIRD_PARTY_BYOK_PROVIDERS.has(provider)) {
+    return false;
+  }
+  return input.code === 'credits_insufficient'
+    || input.code === 'model_probe_credits_insufficient'
+    || input.publicFacts?.httpStatus === 402
+    || input.publicFacts?.upstreamCode === 'credits_insufficient'
+    || input.upstreamCode === 'credits_insufficient';
+}
+
 export function creditInsufficientCopy(localize: LocalizeCopy): { message: string; nextStep: string } {
   return {
     message: localize('积分不足。', 'Not enough credits.', 'Otillräckligt med krediter.'),
@@ -325,6 +351,9 @@ export function isOfficialGatewayProvider(provider: string | undefined): boolean
 }
 
 export function isOfficialGatewayServerError(facts: PublicErrorFacts): boolean {
+  if (['timeout', 'dns', 'connection-refused', 'connection-reset', 'tls'].includes(facts.kind)) {
+    return false;
+  }
   return isOfficialGatewayProvider(facts.provider) && (
     facts.kind === 'unavailable'
     || (facts.httpStatus !== undefined && facts.httpStatus >= 500)

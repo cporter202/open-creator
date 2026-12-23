@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createLocalizedCopy } from '../../i18n/localized-copy.js';
-import { buildIssueAgentPrompt, issueConversationText, issueDiagnosticText, officialGatewayWorkspaceError, presentIssue, publicErrorReason, ytDlpRecoveryTarget } from './issue-catalog.js';
+import { buildIssueAgentPrompt, isCreditsInsufficientError, issueConversationText, issueDiagnosticText, officialGatewayWorkspaceError, presentIssue, publicErrorReason, ytDlpRecoveryTarget } from './issue-catalog.js';
 import { normalizePageIssue } from './page-issue-state.js';
 
 const raw = '后台原文：操作无法完成';
@@ -446,5 +446,34 @@ describe('localized issue copy', () => {
     expect(result).toContain('ocreq_pending_123');
     expect(result).not.toContain('Confirmed information');
     if (language !== 'zh-CN') expect(result).not.toMatch(/\p{Script=Han}/u);
+  });
+
+  it('excludes third-party BYOK providers from OpenCreator credits_insufficient classification', () => {
+    for (const provider of ['seedance', 'kling', 'veo', 'aliyun', 'minimax', 'volcengine'] as const) {
+      expect(isCreditsInsufficientError({
+        code: 'creator_video_upstream_error',
+        publicFacts: { kind: 'http-rejected', provider, httpStatus: 402, upstreamCode: 'credits_insufficient' }
+      })).toBe(false);
+    }
+    expect(isCreditsInsufficientError({
+      code: 'credits_insufficient',
+      publicFacts: { kind: 'http-rejected', provider: 'opencreator-gateway-video', httpStatus: 402, upstreamCode: 'credits_insufficient' }
+    })).toBe(true);
+    expect(isCreditsInsufficientError({ code: 'credits_insufficient' })).toBe(true);
+  });
+
+  it('surfaces client transport cause codes on official gateway 503 instead of masking as a server outage', () => {
+    const facts = {
+      kind: 'timeout' as const,
+      provider: 'opencreator-gateway-video',
+      httpStatus: 503,
+      upstreamCode: 'UND_ERR_CONNECT_TIMEOUT',
+      upstreamMessage: 'Official service request could not be completed (UND_ERR_CONNECT_TIMEOUT)'
+    };
+    const reason = publicErrorReason(facts, 'en-US');
+    expect(reason).toContain('The request timed out');
+    expect(reason).toContain('UND_ERR_CONNECT_TIMEOUT');
+    expect(reason).not.toContain('The service returned a server error');
+    expect(officialGatewayWorkspaceError(facts, createLocalizedCopy('en-US'))).toContain('timed out');
   });
 });
