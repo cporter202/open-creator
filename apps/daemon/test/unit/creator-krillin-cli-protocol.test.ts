@@ -1,4 +1,6 @@
-import { dirname } from 'node:path';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { parse } from '@iarna/toml';
 import { createDefaultCreatorServicesConfig } from '@opencreator/protocol';
 import { describe, expect, it } from 'vitest';
@@ -8,10 +10,12 @@ import {
   outputMappings,
   parseKrillinCliProgressFrame,
   resolveKrillinNlpPython,
-  resolveKrillinCliSource
+  resolveKrillinCliSource,
+  runKrillinCli
 } from '../../src/creator/krillin/cli-runner.js';
+import { failureDiagnosticFromError } from '../../src/telemetry/diagnostic.js';
 import { createKrillinConfigToml } from '../../src/creator/krillin/config-bridge.js';
-import { buildKrillinStageOptions, normalizeKrillinFailure } from '../../src/creator/krillin/adapter.js';
+import { buildKrillinStageOptions, normalizeKrillinFailure, resolveKrillinStageContract } from '../../src/creator/krillin/adapter.js';
 
 describe('KrillinAI CLI protocol', () => {
   it('passes the clip source and duration to the KrillinAI CLI', () => {
@@ -347,5 +351,281 @@ describe('KrillinAI CLI protocol', () => {
     expect(() => buildKrillinCliCommandArguments(undubbedStage as never, [
       { id: 'source', kind: 'source_video', path: '/job/video.mp4' }
     ], buildKrillinStageOptions(undubbedStage as never), undefined)).toThrow('Dubbing is required');
+  });
+
+  it('captures non-JSON stdout errors in KrillinCliError and failure diagnostics when stderr is empty', async () => {
+    if (process.platform === 'win32') return;
+    const root = await mkdtemp(join(tmpdir(), 'opencreator-cli-stdout-fallback-'));
+    try {
+      const resourceRoot = join(root, 'runtime');
+      const jobsRoot = join(root, 'jobs');
+      const dependencyRoot = join(root, 'deps');
+      const workdir = join(jobsRoot, 'job-1', 'subtitle');
+      await mkdir(join(resourceRoot, 'bin'), { recursive: true });
+      await mkdir(workdir, { recursive: true });
+      const cliPath = join(resourceRoot, 'bin', 'krillinai-cli');
+      await writeFile(cliPath, '#!/bin/sh\necho "fatal proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused"\nexit 2\n', 'utf8');
+      await chmod(cliPath, 0o755);
+
+      const config = createDefaultCreatorServicesConfig();
+      let caught: unknown;
+      try {
+        await runKrillinCli({
+          resourceRoot,
+          jobsRoot,
+          dependencyRoot,
+          manifest: {
+            version: 1,
+            platform: process.platform,
+            arch: process.arch,
+            resources: [{ path: 'bin/krillinai-cli', sha256: 'a'.repeat(64), kind: 'executable' }]
+          },
+          stage: {
+            signal: new AbortController().signal,
+            stageRun: { id: 'stage-1', stageId: 'subtitle', progress: {} },
+            job: { id: 'job-1', templateId: 'video-translation', state: {} },
+            inputArtifacts: [],
+            workdir,
+            reportProgress() {}
+          } as never,
+          config,
+          artifacts: [],
+          source: 'https://www.youtube.com/watch?v=demo',
+          options: { originLanguage: 'en', targetLanguage: 'zh_cn' }
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain('proxyconnect tcp');
+      expect((caught as Error).message).toContain('connection refused');
+      const diagnostic = failureDiagnosticFromError(caught, 'krillinai.subtitle');
+      expect(diagnostic?.evidence).toContain('connection_refused');
+      expect(diagnostic?.evidence).toContain('proxy_failed');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('writes resolved system or env proxy into .krillin-cli/config/config.toml when config.proxy is empty', async () => {
+    if (process.platform === 'win32') return;
+    const root = await mkdtemp(join(tmpdir(), 'opencreator-cli-proxy-toml-'));
+    try {
+      const resourceRoot = join(root, 'runtime');
+      const jobsRoot = join(root, 'jobs');
+      const dependencyRoot = join(root, 'deps');
+      const workdir = join(jobsRoot, 'job-proxy', 'subtitle');
+      const capturedToml = join(root, 'captured-config.toml');
+      await mkdir(join(resourceRoot, 'bin'), { recursive: true });
+      await mkdir(workdir, { recursive: true });
+      const cliPath = join(resourceRoot, 'bin', 'krillinai-cli');
+      await writeFile(
+        cliPath,
+        `#!/bin/sh\ncp config/config.toml "${capturedToml}"\nprintf '{"ok":true,"stage":"subtitle","outputs":{}}\\n'\n`,
+        'utf8'
+      );
+      await chmod(cliPath, 0o755);
+
+      const config = createDefaultCreatorServicesConfig();
+      config.proxy = '';
+      await runKrillinCli({
+        resourceRoot,
+        jobsRoot,
+        dependencyRoot,
+        manifest: {
+          version: 1,
+          platform: process.platform,
+          arch: process.arch,
+          resources: [{ path: 'bin/krillinai-cli', sha256: 'a'.repeat(64), kind: 'executable' }]
+        },
+        stage: {
+          signal: new AbortController().signal,
+          stageRun: { id: 'stage-proxy', stageId: 'subtitle', progress: {} },
+          job: { id: 'job-proxy', templateId: 'video-translation', state: {} },
+          inputArtifacts: [],
+          workdir,
+          reportProgress() {}
+        } as never,
+        config,
+        artifacts: [],
+        source: 'https://www.youtube.com/watch?v=demo',
+        options: { originLanguage: 'en', targetLanguage: 'zh_cn' },
+        env: {},
+        resolveSystemProxy: async () => 'http://127.0.0.1:7897'
+      });
+
+      const { readFile } = await import('node:fs/promises');
+      const tomlText = await readFile(capturedToml, 'utf8');
+      expect(tomlText).toContain('proxy = "http://127.0.0.1:7897"');
+
+      await runKrillinCli({
+        resourceRoot,
+        jobsRoot,
+        dependencyRoot,
+        manifest: {
+          version: 1,
+          platform: process.platform,
+          arch: process.arch,
+          resources: [{ path: 'bin/krillinai-cli', sha256: 'a'.repeat(64), kind: 'executable' }]
+        },
+        stage: {
+          signal: new AbortController().signal,
+          stageRun: { id: 'stage-proxy-env', stageId: 'subtitle', progress: {} },
+          job: { id: 'job-proxy', templateId: 'video-translation', state: {} },
+          inputArtifacts: [],
+          workdir,
+          reportProgress() {}
+        } as never,
+        config,
+        artifacts: [],
+        source: 'https://www.youtube.com/watch?v=demo',
+        options: { originLanguage: 'en', targetLanguage: 'zh_cn' },
+        env: { HTTPS_PROXY: 'http://127.0.0.1:10809' },
+        resolveSystemProxy: async () => 'http://127.0.0.1:7897'
+      });
+      expect(await readFile(capturedToml, 'utf8')).toContain('proxy = "http://127.0.0.1:10809"');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('enables sourceOnly passthrough without vertical_subtitle requirement for same-language video translation', () => {
+    const sameLangStage = {
+      job: {
+        templateId: 'video-translation',
+        state: {
+          sourceUrl: 'https://youtu.be/demo',
+          sourceLanguage: 'zh_cn',
+          targetLanguage: 'zh-CN',
+          bilingual: true
+        }
+      },
+      stageRun: { stageId: 'subtitle', id: 'stage-same' },
+      workdir: '/job/stage-same'
+    };
+    const options = buildKrillinStageOptions(sameLangStage as never);
+    expect(options).toMatchObject({ sourceOnly: true, bilingual: false, originLanguage: 'zh_cn', targetLanguage: 'zh_cn' });
+    const args = buildKrillinCliCommandArguments(sameLangStage as never, [], options, undefined);
+    expect(args).toContain('--source-only');
+    expect(resolveKrillinStageContract(sameLangStage as never).requiredOutputKinds).toEqual([
+      'source_subtitle',
+      'target_subtitle'
+    ]);
+
+    for (const pair of [
+      { sourceLanguage: 'auto', targetLanguage: 'zh_cn' },
+      { sourceLanguage: 'zh_cn', targetLanguage: 'zh_tw' },
+      { sourceLanguage: 'en', targetLanguage: 'zh_cn' }
+    ]) {
+      const stage = {
+        job: { templateId: 'video-translation', state: { sourceUrl: 'https://youtu.be/demo', ...pair, bilingual: true } },
+        stageRun: { stageId: 'subtitle', id: 'stage-diff' },
+        workdir: '/job/stage-diff'
+      };
+      expect(buildKrillinStageOptions(stage as never)).toMatchObject({ sourceOnly: false, bilingual: true });
+      expect(resolveKrillinStageContract(stage as never).requiredOutputKinds).toContain('vertical_subtitle');
+    }
+  });
+
+  it('copies source_subtitle to target_language.srt with sameLanguagePassthrough metadata and no fake vertical_subtitle', async () => {
+    if (process.platform === 'win32') return;
+    const root = await mkdtemp(join(tmpdir(), 'opencreator-cli-same-lang-'));
+    try {
+      const resourceRoot = join(root, 'runtime');
+      const jobsRoot = join(root, 'jobs');
+      const dependencyRoot = join(root, 'deps');
+      const workdir = join(jobsRoot, 'job-same', 'subtitle');
+      await mkdir(join(resourceRoot, 'bin'), { recursive: true });
+      await mkdir(workdir, { recursive: true });
+      const srtContent = '1\n00:00:00,000 --> 00:00:02,000\nHello same language\n';
+      const cliPath = join(resourceRoot, 'bin', 'krillinai-cli');
+      await writeFile(
+        cliPath,
+        `#!/bin/sh
+cat <<'EOF' > "${workdir}/origin_language.srt"
+${srtContent}EOF
+printf '{"ok":true,"stage":"subtitle","outputs":{"origin_srt":"origin_language.srt"}}\\n'
+`,
+        'utf8'
+      );
+      await chmod(cliPath, 0o755);
+
+      const config = createDefaultCreatorServicesConfig();
+      const result = await runKrillinCli({
+        resourceRoot,
+        jobsRoot,
+        dependencyRoot,
+        manifest: {
+          version: 1,
+          platform: process.platform,
+          arch: process.arch,
+          resources: [{ path: 'bin/krillinai-cli', sha256: 'a'.repeat(64), kind: 'executable' }]
+        },
+        stage: {
+          signal: new AbortController().signal,
+          stageRun: { id: 'stage-same', stageId: 'subtitle', progress: {} },
+          job: {
+            id: 'job-same',
+            templateId: 'video-translation',
+            state: { sourceLanguage: 'en', targetLanguage: 'en-US', bilingual: true }
+          },
+          inputArtifacts: [],
+          workdir,
+          reportProgress() {}
+        } as never,
+        config,
+        artifacts: [],
+        source: 'https://www.youtube.com/watch?v=demo',
+        options: { originLanguage: 'en', targetLanguage: 'en', sourceOnly: true, bilingual: false }
+      });
+
+      expect(result.map(artifact => artifact.kind)).toEqual(['source_subtitle', 'target_subtitle']);
+      expect(result.some(artifact => artifact.kind === 'vertical_subtitle')).toBe(false);
+      const targetArtifact = result.find(artifact => artifact.kind === 'target_subtitle');
+      expect(targetArtifact?.relativePath).toMatch(/\/target_language\.srt$/);
+      expect(targetArtifact?.metadata).toMatchObject({ sameLanguagePassthrough: true });
+      expect(await readFile(join(workdir, 'target_language.srt'), 'utf8')).toBe(srtContent);
+
+      // Transcription jobs with sourceOnly must NOT synthesize target_subtitle.
+      const transcriptionWorkdir = join(jobsRoot, 'job-transcribe', 'transcription');
+      await mkdir(transcriptionWorkdir, { recursive: true });
+      await writeFile(
+        cliPath,
+        `#!/bin/sh
+cat <<'EOF' > "${transcriptionWorkdir}/origin_language.srt"
+${srtContent}EOF
+printf '{"ok":true,"stage":"subtitle","outputs":{"origin_srt":"origin_language.srt"}}\\n'
+`,
+        'utf8'
+      );
+      await chmod(cliPath, 0o755);
+      const transcriptionResult = await runKrillinCli({
+        resourceRoot,
+        jobsRoot,
+        dependencyRoot,
+        manifest: {
+          version: 1,
+          platform: process.platform,
+          arch: process.arch,
+          resources: [{ path: 'bin/krillinai-cli', sha256: 'a'.repeat(64), kind: 'executable' }]
+        },
+        stage: {
+          signal: new AbortController().signal,
+          stageRun: { id: 'stage-transcribe', stageId: 'transcription', progress: {} },
+          job: { id: 'job-transcribe', templateId: 'transcription', state: { sourceLanguage: 'en' } },
+          inputArtifacts: [],
+          workdir: transcriptionWorkdir,
+          reportProgress() {}
+        } as never,
+        config,
+        artifacts: [],
+        source: 'https://www.youtube.com/watch?v=demo',
+        options: { originLanguage: 'en', targetLanguage: 'en', sourceOnly: true }
+      });
+      expect(transcriptionResult.map(artifact => artifact.kind)).toEqual(['source_subtitle']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

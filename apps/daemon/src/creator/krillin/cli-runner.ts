@@ -15,6 +15,7 @@ import { attachFailureDiagnostic, processFailureDiagnostic, sanitizeFailureDiagn
 import { createKrillinConfigToml } from './config-bridge.js';
 import { dubbingSegmentCacheDir } from './dubbing-resume.js';
 import { gatewayCreatorBinding } from '../../gateway/creator-service-source.js';
+import { resolveSystemProxy } from '../../gateway/system-proxy.js';
 import { isYouTubeSource } from './execution-plan.js';
 import {
   resolveInside,
@@ -93,7 +94,16 @@ function kindFromStructuredDiagnostic(
 ): PublicErrorFacts['kind'] | undefined {
   const fromCode = publicErrorKindForCode(code);
   if (fromCode !== undefined) return fromCode;
+  if (code === 'llm_translation_timeout') return 'timeout';
+  if (
+    diagnostic?.upstream_code === 'timeout'
+    || diagnostic?.upstream_code === 'network_timeout'
+    || diagnostic?.upstream_code === 'edge_tts_timeout'
+  ) {
+    return 'timeout';
+  }
   if (diagnostic?.http_status !== undefined) {
+    if (diagnostic.http_status === 408 || diagnostic.http_status === 504 || diagnostic.http_status === 524) return 'timeout';
     if (diagnostic.http_status === 429) return 'rate-limited';
     if (diagnostic.http_status === 401 || diagnostic.http_status === 403) return 'unauthorized';
     if (diagnostic.http_status >= 500) return 'unavailable';
@@ -180,6 +190,8 @@ type RunKrillinCliInput = {
   options: Record<string, unknown>;
   ytDlpRuntime?: YtDlpRuntime;
   llmOverride?: { baseUrl: string; apiKey: string; model: string };
+  env?: NodeJS.ProcessEnv;
+  resolveSystemProxy?: () => Promise<string | undefined>;
 };
 
 export async function runKrillinCli(input: RunKrillinCliInput): Promise<KrillinResultArtifact[]> {
@@ -207,7 +219,20 @@ export async function runKrillinCli(input: RunKrillinCliInput): Promise<KrillinR
       : undefined,
     ytDlpRuntime: input.ytDlpRuntime
   });
-  const cliConfig = stageConfig(input.config, krillinCliStageId(input.stage.stageRun.stageId), input.options);
+  const proxyEnv = input.env ?? process.env;
+  const envProxy = proxyEnv.HTTPS_PROXY?.trim()
+    || proxyEnv.https_proxy?.trim()
+    || proxyEnv.ALL_PROXY?.trim()
+    || '';
+  const activeProxy = input.config.proxy.trim()
+    || envProxy
+    || (await (input.resolveSystemProxy ?? resolveSystemProxy)())?.trim()
+    || '';
+  const cliConfig = stageConfig(
+    activeProxy === input.config.proxy ? input.config : { ...input.config, proxy: activeProxy },
+    krillinCliStageId(input.stage.stageRun.stageId),
+    input.options
+  );
   const officialBinding = gatewayCreatorBinding(input.config);
   const dubbingCacheDir = dubbingSegmentCacheDir({
     stage: input.stage, config: cliConfig, options: input.options, artifacts: input.artifacts, binding: officialBinding
@@ -321,7 +346,7 @@ export async function runKrillinCli(input: RunKrillinCliInput): Promise<KrillinR
         args,
         operation: `krillinai.${args[0]}`,
         version: input.manifest.cliVersion ?? String(input.manifest.version),
-        proxy: input.config.proxy || process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || '',
+        proxy: activeProxy,
         sourceUrl: stringOption(input.options, 'sourceUrl'),
         cwd: launcherRoot,
         runtimeBin,
@@ -647,10 +672,11 @@ function executeCli(input: {
       reportProgressLine(pendingStdoutLine, reportProgress);
       const response = parseResponse(stdout);
       if (response === undefined) {
+        const rawOutput = stderr.trim() || stdout.trim();
         reject(attachFailureDiagnostic(new KrillinCliError(
           'krillin_cli_failed',
-          redact(stderr || `KrillinAI CLI exited with code ${code ?? 'unknown'}`)
-        ), diagnostic(stderr, code)));
+          redact(rawOutput || `KrillinAI CLI exited with code ${code ?? 'unknown'}`)
+        ), diagnostic(rawOutput, code)));
         return;
       }
       if (response.ok !== true || code !== 0) {
@@ -731,6 +757,27 @@ async function collectArtifacts(
     targetLanguage: input.options.targetLanguage,
     bilingualTop: booleanOption(input.options, 'bilingualTop', true)
   });
+  let passthroughTargetPath: string | undefined;
+  if (
+    input.stage.job.templateId === 'video-translation'
+    && input.stage.stageRun.stageId === 'subtitle'
+    && booleanOption(input.options, 'sourceOnly', false)
+    && !candidates.some(candidate => candidate.kind === 'target_subtitle')
+  ) {
+    const sourceCandidate = candidates.find(candidate => candidate.kind === 'source_subtitle');
+    if (sourceCandidate !== undefined) {
+      const targetDestination = resolve(input.stage.workdir, 'target_language.srt');
+      if (resolve(sourceCandidate.path) !== targetDestination) {
+        await copyFile(sourceCandidate.path, targetDestination);
+      }
+      const targetPath = await realpath(targetDestination);
+      if (!isInside(jobRoot, targetPath)) {
+        throw new CreatorExecutorError('krillin_output_escape', 'KrillinAI output escapes the current Job root: target_srt');
+      }
+      passthroughTargetPath = targetPath;
+      candidates.push({ field: 'target_srt', kind: 'target_subtitle', path: targetPath });
+    }
+  }
   const result: KrillinResultArtifact[] = [];
   for (const { field, kind, path } of candidates) {
     const info = await stat(path);
@@ -766,7 +813,8 @@ async function collectArtifacts(
         ? {
           metadata: {
             ...krillinTranslationReport(response),
-            ...(kind === 'target_subtitle' && dubbingAlignmentPath !== undefined ? { dubbingAlignmentPath } : {})
+            ...(kind === 'target_subtitle' && dubbingAlignmentPath !== undefined ? { dubbingAlignmentPath } : {}),
+            ...(kind === 'target_subtitle' && passthroughTargetPath === path ? { sameLanguagePassthrough: true } : {})
           }
         }
         : {})
