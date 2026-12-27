@@ -16,10 +16,12 @@ export function createCreatorTelemetrySink(input: {
   readAccount(job: CreatorJob): CreatorTelemetryAccountSnapshot;
   readStartAccount?(): Pick<CreatorTaskTrace, 'auth_state' | 'account_id' | 'payment_state'>;
   readExecutionMode?(job: CreatorJob): CreatorTaskTrace['execution_mode'];
+  appVersion?: string;
   now?(): string;
   enabled?: boolean;
 }) {
   const now = input.now ?? (() => new Date().toISOString());
+  const appVersion = input.appVersion?.trim() || process.env.OPENCREATOR_APP_VERSION?.trim() || undefined;
   let enabled = input.enabled !== false;
   let pending: CreatorTaskTrace[] = [];
   let scheduled = false;
@@ -47,7 +49,12 @@ export function createCreatorTelemetrySink(input: {
         if (!critical) return;
         pending.shift();
       }
-      pending.push({ ...event, event_id: traceEventId(key), occurred_at: now() });
+      pending.push({
+        ...event,
+        ...(appVersion && !event.app_version ? { app_version: appVersion } : {}),
+        event_id: traceEventId(key),
+        occurred_at: now()
+      });
       scheduleTraceFlush();
     } catch { /* Telemetry is best effort. */ }
   }
@@ -77,7 +84,8 @@ export function createCreatorTelemetrySink(input: {
         account: input.readAccount(job),
         ...(issue === undefined ? {} : { issue }),
         ...(diagnostic === undefined ? {} : { diagnostic }),
-        ...(failureFacts === undefined ? {} : { failureFacts })
+        ...(failureFacts === undefined ? {} : { failureFacts }),
+        ...(appVersion ? { appVersion } : {})
       });
       if (supportsCreatorTaskTrace(job.templateId) && eventType === 'task_finished') {
         const failure = event.failure ? { ...event.failure } : undefined;
@@ -108,7 +116,7 @@ export function createCreatorTelemetrySink(input: {
       }
     },
     traceEnabled(): boolean { return enabled; },
-    translationSetup({ sessionId, step, jobId, reason }: TranslationSetupEvent): void {
+    translationSetup({ sessionId, step, jobId, reason, action }: TranslationSetupEvent): void {
       // A draft may have no job yet. Only associate its setup session with a job after submission.
       trace({
         event_type: 'translation_setup',
@@ -116,8 +124,11 @@ export function createCreatorTelemetrySink(input: {
         task_id: `setup:${sessionId}`,
         code: step,
         ...(step === 'submitted' ? { attempt_id: jobId } : {}),
+        ...(step === 'cta_clicked' && action ? { stage_id: action } : {}),
         ...(step === 'blocked' && reason ? { failure: { error_code: reason } } : {})
-      }, `translation-setup:${sessionId}:${step}`);
+      }, step === 'cta_clicked' && action
+        ? `translation-setup:${sessionId}:${step}:${action}`
+        : `translation-setup:${sessionId}:${step}`);
     },
     taskStarted(job: CreatorJob): void {
       if (!enabled || !supportsCreatorTaskTrace(job.templateId)) return;

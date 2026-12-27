@@ -1,4 +1,5 @@
 import { isDirectTransport } from '../gateway/supplier.js';
+import { resolveCreatorProxy } from '../gateway/system-proxy.js';
 import type Database from 'better-sqlite3';
 import type { CodexAvailabilityProbe, CodexRuntimeComponentReadiness } from '@opencreator/protocol';
 import cors from '@fastify/cors';
@@ -624,6 +625,7 @@ export async function buildServer(input: BuildServerInput) {
   const creatorTelemetry = createCreatorTelemetrySink({
     outbox: creatorTelemetryOutbox,
     enabled: process.env.OPENCREATOR_TELEMETRY_ENABLED !== '0',
+    appVersion: process.env.OPENCREATOR_APP_VERSION?.trim() || undefined,
     readStartAccount() {
       const authState = telemetryAuthState();
       const accountId = authState === 'signed_in' ? gatewayAccount.peekState().account?.id : undefined;
@@ -796,7 +798,7 @@ export async function buildServer(input: BuildServerInput) {
   await douyinConnection.initialize();
   await registerPlatformConnectionRoutes(server, youtubeConnection, douyinConnection);
   const videoMetadataService = input.videoMetadataService ?? createVideoMetadataService({
-    getProxy: async () => (await readCommonProxy()).trim(),
+    getProxy: async targetUrl => resolveCreatorProxy(await readCommonProxy(), targetUrl),
     getYtDlpRuntime: sourceUrl => getCreatorYtDlpRuntime?.(sourceUrl),
     isYouTubeConnected: async () => {
       await youtubeConnection.refreshBrowserSession();
@@ -936,7 +938,7 @@ export async function buildServer(input: BuildServerInput) {
           root: join(runtimeDir, 'yt-dlp'),
           bundledRuntime: ytDlp,
           restoreInBackground: true,
-          readProxy: async () => (await readCommonProxy()).trim()
+          readProxy: async () => resolveCreatorProxy(await readCommonProxy(), 'https://api.github.com')
         });
       } catch (error) {
         console.warn(`yt-dlp updater is unavailable: ${formatError(error)}`);

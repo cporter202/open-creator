@@ -11,7 +11,7 @@ import VideoTranslationWorkspace from './VideoTranslationWorkspace.js';
 import type { RuntimeDependenciesController } from '../../app/use-runtime-dependencies.js';
 import type { PlatformConnectionsService } from '../../services/platform-connections-service.js';
 import { canOfferSkipPlatformCaptions } from './TranslationFailureInlineRecovery.js';
-import { translationSetupBlockReason } from './use-translation-model.js';
+import { isAsrUnconfigured, translationSetupBlockReason } from './use-translation-model.js';
 import { OfficialServicesContext } from './official-services.js';
 import DashboardGenerationAccess from './DashboardGenerationAccess.js';
 
@@ -81,11 +81,11 @@ describe('video translation two-step flow', () => {
   const catalog = { getTextCatalog: async () => ({ models: [] }) };
 
   it.each([
-    ['zh-CN', '登录 · 官方服务', '开始翻译 · 官方服务'],
-    ['en-US', 'Sign in · Official service', 'Start translation · Official service'],
-    ['fr-FR', 'Se connecter · Service officiel', 'Commencer la traduction · Service officiel']
+    ['zh-CN', '1 步登录，免费领 100 积分（Google / GitHub 免配置直跑）', '开始翻译 · 官方服务'],
+    ['en-US', 'Sign in in 1 step for 100 free credits (Google / GitHub — ready to run)', 'Start translation · Official service'],
+    ['fr-FR', 'Connectez-vous en 1 étape pour 100 crédits gratuits (Google / GitHub — prêt à l’emploi)', 'Commencer la traduction · Service officiel']
   ] as const)('tracks one setup through login and waits for explicit confirmation (%s)', async (language, login, start) => {
-    const recordTranslationSetup = vi.fn(async (_event: { sessionId: string; step: string; jobId?: string }) => {});
+    const recordTranslationSetup = vi.fn(async (_event: { sessionId: string; step: string; action?: string; jobId?: string }) => {});
     const services = { ...configuredSpeech(), recordTranslationSetup };
     services.getCodexModelStatus.mockResolvedValue({ authentication: 'none', apiKeyConfigured: false, baseUrl: '', model: '' });
     const session = mount(initialJob({}, []), undefined, services, manual, catalog, true, language);
@@ -95,9 +95,10 @@ describe('video translation two-step flow', () => {
       models: [{ id: 'vendor/text', modality: 'text', capabilities: ['chat', 'responses'] }] });
     expect(stageCalls(session.applyAction)).toHaveLength(0);
     fireEvent.click(await screen.findByRole('button', { name: start }));
-    await waitFor(() => expect(recordTranslationSetup).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(recordTranslationSetup).toHaveBeenCalledTimes(5));
     const events = recordTranslationSetup.mock.calls.map(([event]) => event);
-    expect(events.map(event => event.step)).toEqual(['entered', 'blocked', 'configured', 'submitted']);
+    expect(events.map(event => event.step)).toEqual(['entered', 'blocked', 'cta_clicked', 'configured', 'submitted']);
+    expect(events[2]?.action).toBe('signin_clicked');
     expect(new Set(events.map(event => event.sessionId)).size).toBe(1);
     expect(events.at(-1)?.jobId).toBe('flow_job');
     expect(JSON.stringify(events)).not.toMatch(/youtube|example.test|apiKey/i);
@@ -138,6 +139,7 @@ describe('video translation two-step flow', () => {
     expect(screen.getByRole('dialog', { name: '登录后继续创作' })).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '关闭登录窗口' }));
     expect(session.draft()).toMatchObject({ sourceUrl: 'https://www.youtube.com/watch?v=flow-test', targetLanguage: 'zh_cn' });
+    fireEvent.click(screen.getByRole('button', { name: '自带 API Key 或本地离线模式（高级）' }));
     fireEvent.click(screen.getByRole('button', { name: '使用自己的模型' }));
     expect(await screen.findByRole('dialog', { name: '翻译模型设置' })).toBeVisible();
     expect(stageCalls(session.applyAction)).toHaveLength(0);
@@ -179,6 +181,9 @@ describe('video translation two-step flow', () => {
     });
     const session = mount(initialJob({}, []), undefined, { ...services, saveConfig } as typeof services, manual, catalog, true);
     if (authentication === 'chatgpt') await screen.findByRole('button', { name: '开始翻译' });
+    if (authentication === 'none') {
+      fireEvent.click(await screen.findByRole('button', { name: '自带 API Key 或本地离线模式（高级）' }));
+    }
     fireEvent.click(await screen.findByRole('button', { name: authentication === 'none' ? '使用自己的模型' : '设置翻译模型' }));
     const dialog = within(await screen.findByRole('dialog', { name: '翻译模型设置' }));
     fireEvent.click(await dialog.findByRole('button', { name: '自定义模型服务' }));
@@ -1905,6 +1910,474 @@ describe('video translation two-step flow', () => {
     const view = mount(initialJob({}, []), undefined, configuredSpeech(), manual, catalog, true, 'en-US', { runtimeDependencies });
     expect(await screen.findByText('WhisperKit large-v2')).toBeVisible();
     expect(screen.getByRole('progressbar', { name: 'Local ASR download progress' })).toHaveAttribute('value', '50');
+    view.unmount();
+  });
+
+  it('collapses secondary BYOK/local drawer by default under codex_unconfigured, auto-expands when !canOfferLogin, and tracks cta_clicked actions once per session', async () => {
+    const recordTranslationSetup = vi.fn(async (_event: { sessionId: string; step: string; reason?: string; action?: string; jobId?: string }) => {});
+    const services = { ...configuredSpeech(), recordTranslationSetup };
+    services.getCodexModelStatus.mockResolvedValue({ authentication: 'none', apiKeyConfigured: false, baseUrl: '', model: '' });
+    const downloadComponents = vi.fn(async () => {});
+    const runtimeDependencies: RuntimeDependenciesController = {
+      phase: 'idle',
+      componentsStatus: {
+        platform: 'win32',
+        arch: 'x64',
+        selectedProvider: 'whisper.cpp',
+        selectedModel: 'tiny',
+        components: [{
+          id: 'whisper.cpp',
+          name: 'whisper.cpp',
+          available: true,
+          version: null,
+          supportedVersion: '1.9.2',
+          installedAt: null,
+          path: 'C:\\deps',
+          source: 'GitHub',
+          models: [{ id: 'tiny', installed: false, bytes: 78 * 1024 * 1024 }],
+          state: 'not_installed',
+          model: 'tiny',
+          item: null,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: null,
+          bytesPerSecond: null,
+          remainingSeconds: null,
+          error: null
+        }]
+      },
+      downloadComponents,
+      refreshComponents: vi.fn(async () => {}),
+      checkYtDlpUpdate: vi.fn(),
+      updateYtDlp: vi.fn()
+    };
+
+    const view = mount(initialJob({}, []), undefined, services, manual, catalog, true, 'zh-CN', { runtimeDependencies });
+    const primaryCta = await screen.findByRole('button', { name: '1 步登录，免费领 100 积分（Google / GitHub 免配置直跑）' });
+    expect(primaryCta).toBeVisible();
+    const drawerToggle = screen.getByRole('button', { name: '自带 API Key 或本地离线模式（高级）' });
+    expect(drawerToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: '使用自己的模型' })).toBeNull();
+
+    fireEvent.click(primaryCta);
+    fireEvent.click(screen.getByRole('button', { name: '关闭登录窗口' }));
+    fireEvent.click(primaryCta);
+    fireEvent.click(screen.getByRole('button', { name: '关闭登录窗口' }));
+
+    fireEvent.click(drawerToggle);
+    expect(drawerToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: '使用自己的模型' })).toBeVisible();
+    fireEvent.click(drawerToggle);
+    fireEvent.click(drawerToggle);
+
+    fireEvent.click(screen.getByRole('button', { name: '一键下载本地语音识别' }));
+    fireEvent.click(screen.getByRole('link', { name: '语音识别设置' }));
+
+    await waitFor(() => {
+      const ctaEvents = recordTranslationSetup.mock.calls
+        .map(([event]) => event)
+        .filter(event => event.step === 'cta_clicked');
+      expect(ctaEvents.map(event => event.action)).toEqual([
+        'signin_clicked',
+        'custom_expanded',
+        'local_asr_download_clicked',
+        'settings_clicked'
+      ]);
+      expect(new Set(ctaEvents.map(event => event.sessionId)).size).toBe(1);
+    });
+    view.unmount();
+
+    // Auto-expand secondary drawer when !canOfferLogin (e.g. custom model missing credentials with no gatewayAccountService / configure mode)
+    const customMissing = configuredSpeech();
+    const customConfig = await customMissing.getConfig();
+    customConfig.config.llm = { ...customConfig.config.llm, source: 'custom', baseUrl: 'https://example.test/v1', model: 'local-text', apiKey: '' };
+    customMissing.getConfig.mockResolvedValue({ ...customConfig, configuredCredentials: [] });
+    const configureView = mount(initialJob({}, []), undefined, customMissing, manual, undefined, true, 'en-US');
+    expect(await screen.findByRole('button', { name: 'Custom model service' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Sign in in 1 step/i })).toBeNull();
+    configureView.unmount();
+  });
+
+  it('keeps URL/file/language inputs enabled under textSetupBlocked and preserves filled URL & languages across Portal login without stale navigation draft', async () => {
+    const services = configuredSpeech();
+    services.getCodexModelStatus.mockResolvedValue({ authentication: 'none', apiKeyConfigured: false, baseUrl: '', model: '' });
+    const session = mount(initialJob({ sourceUrl: '', sourceLanguage: 'auto', targetLanguage: 'en' }, []), undefined, services, manual, catalog, true, 'en-US');
+
+    const primaryCta = await screen.findByRole('button', { name: 'Sign in in 1 step for 100 free credits (Google / GitHub — ready to run)' });
+    expect(primaryCta).toBeVisible();
+
+    const urlInput = screen.getByRole('textbox', { name: 'Video link' });
+    const fileInput = screen.getByLabelText('Upload video, audio, or SRT subtitles');
+    expect(urlInput).toBeEnabled();
+    expect(fileInput).toBeEnabled();
+
+    fireEvent.change(urlInput, { target: { value: 'https://www.youtube.com/watch?v=portal-keep-123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Translation settings' }));
+    const sourceSelect = screen.getByRole('combobox', { name: 'Source language' });
+    const targetSelect = screen.getByRole('combobox', { name: 'Translate to' });
+    expect(sourceSelect).toBeEnabled();
+    expect(targetSelect).toBeEnabled();
+    changeControl(sourceSelect, { target: { value: 'ja' } });
+    changeControl(targetSelect, { target: { value: 'zh_cn' } });
+
+    fireEvent.click(primaryCta);
+    expect(screen.getByRole('dialog', { name: 'Sign in to continue creating' })).toBeVisible();
+
+    // Portal login transitions signed_out -> authorizing -> signed_in without unmounting workspace
+    session.updateGateway({ ...manual, source: 'gateway', authState: 'authorizing', activationState: 'loading' });
+    session.updateGateway({
+      ...manual,
+      source: 'gateway',
+      authState: 'signed_in',
+      activationState: 'ready',
+      translationTargetLanguage: 'fr',
+      account: { id: 'account_1', email: 'test@example.test', verified: true },
+      bindingVersion: '1',
+      models: [{ id: 'vendor/text', modality: 'text', capabilities: ['chat', 'responses'] }]
+    });
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Sign in in 1 step/i })).toBeNull());
+    expect(screen.getByRole('textbox', { name: 'Video link' })).toHaveValue('https://www.youtube.com/watch?v=portal-keep-123');
+    expect(screen.getByRole('combobox', { name: 'Source language' })).toHaveValue('ja');
+    expect(screen.getByRole('combobox', { name: 'Translate to' })).toHaveValue('zh_cn');
+    expect(stageCalls(session.applyAction)).toHaveLength(0);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Start translation · Official service' }));
+    await waitFor(() => expect(stageCalls(session.applyAction)).toHaveLength(1));
+    expect(session.draft()).toMatchObject({
+      sourceUrl: 'https://www.youtube.com/watch?v=portal-keep-123',
+      sourceLanguage: 'ja',
+      targetLanguage: 'zh_cn'
+    });
+    session.unmount();
+  });
+
+  it('validates translation URLs on blur/paste without mid-typing flash, allows http YouTube/Bilibili and Douyin share text, and offers inline local video fallback', async () => {
+    const services = configuredSpeech();
+    const session = mount(initialJob({ sourceUrl: '' }, []), undefined, services, manual, catalog, true, 'en-US');
+    const urlInput = await screen.findByRole('textbox', { name: 'Video link' });
+
+    // Typing a partial URL must NOT flash an unsupported error mid-typing
+    fireEvent.change(urlInput, { target: { value: 'https://ex' } });
+    expect(screen.queryByRole('button', { name: 'Switch to local video file' })).toBeNull();
+    expect(screen.queryByText(/not from a supported video platform/i)).toBeNull();
+
+    // Blurring an unsupported URL shows inline warning + Switch to local video file CTA
+    fireEvent.change(urlInput, { target: { value: 'https://example.com/video/123' } });
+    fireEvent.blur(urlInput);
+    expect(await screen.findByText(/not from a supported video platform/i)).toBeVisible();
+    const switchBtn = screen.getByRole('button', { name: 'Switch to local video file' });
+    expect(switchBtn).toBeVisible();
+
+    // Typing a valid http:// YouTube link clears the error immediately
+    fireEvent.change(urlInput, { target: { value: 'http://www.youtube.com/watch?v=abc123' } });
+    expect(screen.queryByText(/not from a supported video platform/i)).toBeNull();
+    fireEvent.blur(urlInput);
+    expect(screen.queryByText(/not from a supported video platform/i)).toBeNull();
+
+    // Douyin share text is accepted cleanly
+    fireEvent.change(urlInput, { target: { value: '分享视频 https://v.douyin.com/abc123/ 复制打开抖音' } });
+    fireEvent.blur(urlInput);
+    expect(screen.queryByText(/not from a supported video platform/i)).toBeNull();
+
+    // Unsupported URL -> clicking Switch to local video file clears URL and switches sourceType to file
+    fireEvent.change(urlInput, { target: { value: 'https://unsupported.example.org/watch/9' } });
+    fireEvent.blur(urlInput);
+    fireEvent.click(await screen.findByRole('button', { name: 'Switch to local video file' }));
+    expect(screen.queryByText(/not from a supported video platform/i)).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'Video link' })).toHaveValue('');
+    session.unmount();
+  });
+
+  it('detects default unconfigured openai ASR and mounts reachable draft-state ASR preflight self-recovery with saveConfig before downloadComponents and honest cloud toggle', async () => {
+    const defaultOpenAiEmpty = {
+      config: {
+        llm: { source: 'custom' as const, baseUrl: 'https://example.test/v1', apiKey: '', model: 'local-text' },
+        transcription: {
+          provider: 'openai' as const,
+          openai: { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'whisper-1' },
+          fasterWhisper: { model: 'medium' as const },
+          whisperCpp: { model: 'large-v3-turbo' as const },
+          whisperKit: { model: 'large-v2' as const },
+          funasr: { baseUrl: '', apiKey: '', model: '' },
+          volcengine: { appId: '', accessToken: '', resourceId: '' },
+          aliyun: { speech: { accessKeyId: '', accessKeySecret: '', appKey: '' } },
+          enableGpuAcceleration: false
+        },
+        tts: { provider: 'edge-tts' as const, openai: { baseUrl: '', apiKey: '', model: '' }, aliyun: { baseUrl: '', apiKey: '', model: '' }, volcengine: { baseUrl: '', appId: '', accessToken: '', model: '' } },
+        image: { provider: 'openai' as const, openai: { baseUrl: '', apiKey: '', model: '' }, gemini: { baseUrl: '', apiKey: '', model: '' }, grok: { baseUrl: '', apiKey: '', model: '' } },
+        video: { provider: 'veo' as const, veo: { baseUrl: '', apiKey: '', model: '' }, sora: { baseUrl: '', apiKey: '', model: '' }, grok: { baseUrl: '', apiKey: '', model: '' }, minimax: { baseUrl: '', apiKey: '', model: '' } },
+        proxy: ''
+      },
+      configuredCredentials: ['llm.apiKey']
+    };
+    expect(isAsrUnconfigured({ official: false, asrConfigResponse: defaultOpenAiEmpty as never })).toBe(true);
+    expect(isAsrUnconfigured({ official: true, asrConfigResponse: defaultOpenAiEmpty as never })).toBe(false);
+
+    const callOrder: string[] = [];
+    const saveConfig = vi.fn(async (nextConfig: unknown) => {
+      callOrder.push('saveConfig');
+      return { config: nextConfig, configuredCredentials: ['llm.apiKey'] };
+    });
+    const downloadComponents = vi.fn(async (id?: string) => {
+      callOrder.push(`downloadComponents:${id}`);
+    });
+    const setSource = vi.fn(async (source: 'gateway' | 'manual') => ({
+      ...manual,
+      source,
+      authState: 'signed_in' as const,
+      activationState: 'ready' as const,
+      account: { id: 'acct_1', email: 'u@example.test', verified: true },
+      bindingVersion: '1',
+      models: [{ id: 'vendor/text', modality: 'text' as const, capabilities: ['chat' as const] }]
+    }));
+
+    const services = {
+      ...configuredSpeech(),
+      getConfig: vi.fn(async () => defaultOpenAiEmpty),
+      saveConfig
+    };
+    const runtimeDependencies: RuntimeDependenciesController = {
+      phase: 'idle',
+      componentsStatus: {
+        platform: 'win32',
+        arch: 'x64',
+        selectedProvider: 'whisper.cpp',
+        selectedModel: 'large-v3-turbo',
+        components: [{
+          id: 'whisper.cpp',
+          name: 'whisper.cpp',
+          available: true,
+          version: null,
+          supportedVersion: '1.9.2',
+          installedAt: null,
+          path: 'C:\\deps',
+          source: 'GitHub',
+          models: [
+            { id: 'tiny', installed: false, bytes: 78 * 1024 * 1024 },
+            { id: 'large-v3-turbo', installed: false, bytes: Math.round(1.62 * 1024 ** 3) }
+          ],
+          state: 'not_installed',
+          model: 'large-v3-turbo',
+          item: null,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: null,
+          bytesPerSecond: null,
+          remainingSeconds: null,
+          error: null
+        }]
+      },
+      downloadComponents,
+      refreshComponents: vi.fn(async () => {}),
+      checkYtDlpUpdate: vi.fn(),
+      updateYtDlp: vi.fn()
+    };
+
+    // Draft job with open preflight ASR issue (no failed stageRun!)
+    const draftWithAsrPreflight = initialJob({ sourceType: 'file', sourceUrl: '' }, []);
+    draftWithAsrPreflight.status = 'draft';
+    draftWithAsrPreflight.issues = [{
+      id: 'issue_asr_preflight',
+      diagnosticId: 'diag_asr_preflight',
+      code: 'transcription',
+      category: 'configuration',
+      source: 'preflight',
+      severity: 'error',
+      status: 'open',
+      stageId: 'subtitle',
+      scope: { kind: 'creator-job', jobId: 'flow_job' },
+      summaryKey: 'preflight.transcription',
+      summaryParams: {},
+      fallbackMessage: 'Complete the Base URL, model, and API key for Speech recognition.',
+      retryable: false,
+      repairActions: [],
+      fingerprint: 'fp_asr_preflight',
+      occurrenceCount: 1,
+      occurredAt: '2026-12-26T00:00:00.000Z',
+      lastOccurredAt: '2026-12-26T00:00:00.000Z'
+    }];
+
+    const signedInManual: GatewayAccountState = {
+      ...manual,
+      source: 'manual',
+      authState: 'signed_in',
+      account: { id: 'acct_1', email: 'u@example.test', verified: true }
+    };
+    const gwService = { ...catalog, setSource };
+
+    const view = mount(draftWithAsrPreflight, undefined, services as never, signedInManual, gwService as never, true, 'en-US', { runtimeDependencies });
+    expect(await screen.findByText('Speech recognition service is not ready')).toBeVisible();
+    const downloadTinyBtn = screen.getByRole('button', { name: 'Download local whisper.cpp tiny (78 MB)' });
+    fireEvent.click(downloadTinyBtn);
+
+    await waitFor(() => expect(downloadComponents).toHaveBeenCalledWith('whisper.cpp'));
+    expect(callOrder).toEqual(['saveConfig', 'downloadComponents:whisper.cpp']);
+    expect(saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+      transcription: expect.objectContaining({
+        provider: 'whisper.cpp',
+        whisperCpp: expect.objectContaining({ model: 'tiny' })
+      })
+    }));
+
+    const cloudBtn = screen.getByRole('button', { name: 'Switch to official cloud service (no download)' });
+    fireEvent.click(cloudBtn);
+    await waitFor(() => expect(setSource).toHaveBeenCalledWith('gateway'));
+    view.unmount();
+  });
+
+  it('keeps the standalone local-video file input mounted after clicking Switch to local video file so selecting a file succeeds', async () => {
+    const uploadSourceVideo = vi.fn(async (_jobId: string, request: { file: File; expectedRevision: number }) => ({
+      job: initialJob({ sourceType: 'file', sourceUrl: '', sourceArtifactId: 'src_uploaded_1' }, [{
+        id: 'src_uploaded_1',
+        jobId: 'flow_job',
+        kind: 'source_video',
+        version: 1,
+        status: 'completed',
+        path: `/tmp/${request.file.name}`,
+        scopeKey: null,
+        inputFingerprint: null,
+        sha256: null,
+        sourceArtifactIds: [],
+        metadata: { source: 'local-upload', fileName: request.file.name, size: request.file.size, mimeType: request.file.type },
+        createdAt: '2026-12-26T00:00:00.000Z'
+      }])
+    }));
+    const view = mount(
+      initialJob({ sourceType: 'url', sourceUrl: '' }, []),
+      undefined,
+      configuredSpeech() as never,
+      manual,
+      catalog as never,
+      false,
+      'en-US',
+      { uploadSourceVideo }
+    );
+    const urlInput = screen.getByPlaceholderText(/Paste a video URL/i);
+    fireEvent.change(urlInput, { target: { value: 'https://unsupported.example.test/video/1' } });
+    fireEvent.blur(urlInput);
+    expect(await screen.findByText(/not from a supported video platform/i)).toBeVisible();
+
+    const switchBtn = screen.getByRole('button', { name: 'Switch to local video file' });
+    fireEvent.click(switchBtn);
+
+    // Error clears, yet the hidden file input MUST remain mounted so OS file picker change event is not dropped!
+    expect(screen.queryByText(/not from a supported video platform/i)).toBeNull();
+    const hiddenFileInput = document.querySelector('input[type="file"][aria-label="Switch to local video file"]') as HTMLInputElement | null;
+    expect(hiddenFileInput).not.toBeNull();
+    const sampleFile = new File(['video-bytes'], 'standalone-sample.mp4', { type: 'video/mp4' });
+    fireEvent.change(hiddenFileInput!, { target: { files: [sampleFile] } });
+    await waitFor(() => expect(uploadSourceVideo).toHaveBeenCalledWith('flow_job', expect.objectContaining({ file: sampleFile })));
+    view.unmount();
+  });
+
+  it('persists transcription.provider via saveConfig strictly before downloadComponents when downloading local ASR from TranslationSetupCard secondary drawer', async () => {
+    const callOrder: string[] = [];
+    const defaultOpenAiEmpty = {
+      config: {
+        llm: { source: 'codex' as const, baseUrl: '', apiKey: '', model: '' },
+        transcription: {
+          provider: 'openai' as const,
+          enableGpuAcceleration: false,
+          openai: { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'whisper-1' },
+          fasterWhisper: { model: 'medium' as const },
+          whisperKit: { model: 'large-v2' as const },
+          whisperCpp: { model: 'large-v3-turbo' as const },
+          aliyun: { oss: { accessKeyId: '', accessKeySecret: '', bucket: '' }, speech: { accessKeyId: '', accessKeySecret: '', appKey: '' } },
+          volcengine: { appId: '', accessToken: '', resourceId: 'volc.bigasr.auc_turbo' },
+          funasr: { baseUrl: '', apiKey: '', model: '', timeoutMs: 60000 }
+        },
+        tts: {
+          provider: 'edge-tts' as const,
+          openai: { baseUrl: '', apiKey: '', model: '' },
+          aliyun: { oss: { accessKeyId: '', accessKeySecret: '', bucket: '' }, speech: { accessKeyId: '', accessKeySecret: '', appKey: '' } },
+          volcengine: { appId: '', accessToken: '', model: '' },
+          minimax: { baseUrl: '', apiKey: '', model: '' }
+        },
+        image: { openai: { baseUrl: '', apiKey: '', model: '' }, openrouter: { baseUrl: '', apiKey: '', model: '' } },
+        video: { openai: { baseUrl: '', apiKey: '', model: '' }, seedance: { baseUrl: '', apiKey: '', model: '' }, veo: { baseUrl: '', apiKey: '', model: '' } },
+        proxy: ''
+      },
+      configuredCredentials: []
+    };
+    const saveConfig = vi.fn(async (nextConfig: unknown) => {
+      callOrder.push('saveConfig');
+      return { config: nextConfig, configuredCredentials: [] };
+    });
+    const downloadComponents = vi.fn(async (id?: string) => {
+      callOrder.push(`downloadComponents:${id}`);
+    });
+    const services = {
+      ...configuredSpeech(),
+      getConfig: vi.fn(async () => defaultOpenAiEmpty),
+      getCodexModelStatus: vi.fn(async () => ({ authentication: 'none', apiKeyConfigured: false })),
+      saveConfig
+    };
+    const runtimeDependencies: RuntimeDependenciesController = {
+      phase: 'idle',
+      componentsStatus: {
+        platform: 'win32',
+        arch: 'x64',
+        selectedProvider: 'whisper.cpp',
+        selectedModel: 'large-v3-turbo',
+        components: [{
+          id: 'whisper.cpp',
+          name: 'whisper.cpp',
+          available: true,
+          version: null,
+          supportedVersion: '1.9.2',
+          installedAt: null,
+          path: 'C:\\deps',
+          source: 'GitHub',
+          models: [
+            { id: 'tiny', installed: false, bytes: 78 * 1024 * 1024 },
+            { id: 'large-v3-turbo', installed: false, bytes: Math.round(1.62 * 1024 ** 3) }
+          ],
+          state: 'not_installed',
+          model: 'large-v3-turbo',
+          item: null,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: null,
+          bytesPerSecond: null,
+          remainingSeconds: null,
+          error: null
+        }]
+      },
+      downloadComponents,
+      refreshComponents: vi.fn(async () => {}),
+      checkYtDlpUpdate: vi.fn(),
+      updateYtDlp: vi.fn()
+    };
+
+    const signedOutManual: GatewayAccountState = {
+      ...manual,
+      source: 'manual',
+      authState: 'signed_out'
+    };
+    const view = mount(
+      initialJob({ sourceType: 'file', sourceUrl: '' }, []),
+      undefined,
+      services as never,
+      signedOutManual,
+      catalog as never,
+      true,
+      'en-US',
+      { runtimeDependencies }
+    );
+    const drawerToggle = await screen.findByRole('button', { name: /Bring your own API key or local offline mode/i });
+    fireEvent.click(drawerToggle);
+    const downloadBtn = await screen.findByRole('button', { name: /Download local ASR/i });
+    fireEvent.click(downloadBtn);
+
+    await waitFor(() => expect(downloadComponents).toHaveBeenCalledWith('whisper.cpp'));
+    expect(callOrder).toEqual(['saveConfig', 'downloadComponents:whisper.cpp']);
+    expect(saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+      transcription: expect.objectContaining({
+        provider: 'whisper.cpp',
+        whisperCpp: expect.objectContaining({ model: 'tiny' })
+      })
+    }));
     view.unmount();
   });
 

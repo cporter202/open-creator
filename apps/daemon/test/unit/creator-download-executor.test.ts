@@ -142,6 +142,68 @@ describe('creator download executor', () => {
     expect(await readFile(result.outputs[0]!.path!, 'utf8')).toContain('Hello subtitles');
   });
 
+  it('falls back to resolveSystemProxy for both download and preparePreviewSource when config.proxy is empty', async () => {
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+      vi.stubEnv(key, '');
+    }
+    try {
+      const binaries = await fakeBinaries();
+      const emptyConfig = await binaries.configStore.read();
+      emptyConfig.proxy = '';
+      const resolveOsProxy = vi.fn(async () => 'http://127.0.0.1:7899');
+      const executor = createDownloadExecutor({
+        ...binaries,
+        configStore: { read: async () => emptyConfig },
+        resolveSystemProxy: resolveOsProxy
+      } as never);
+
+      const workdir = join(tempDir, 'sys-proxy-probe');
+      await mkdir(workdir);
+      const probeUrl = 'https://www.instagram.com/reel/abc123/';
+      await executor.run(stageInput({
+        workdir,
+        stageId: 'probe',
+        state: { sourceUrl: probeUrl }
+      }));
+      const probeArgs = JSON.parse(await readFile(join(workdir, 'args.json'), 'utf8')) as string[];
+      expect(probeArgs).toEqual(expect.arrayContaining(['--proxy', 'http://127.0.0.1:7899']));
+      expect(resolveOsProxy).toHaveBeenCalledWith({ targetUrl: probeUrl });
+
+      const previewDir = join(tempDir, 'sys-proxy-preview');
+      await mkdir(previewDir);
+      await executor.run(previewInput({
+        workdir: previewDir,
+        sourceUrl: 'https://www.youtube.com/watch?v=sysproxy1'
+      }));
+      const previewArgs = JSON.parse(await readFile(join(previewDir, 'args.json'), 'utf8')) as string[];
+      expect(previewArgs).toEqual(expect.arrayContaining(['--proxy', 'http://127.0.0.1:7899']));
+      expect(resolveOsProxy).toHaveBeenCalledWith({ targetUrl: 'https://www.youtube.com/watch?v=sysproxy1' });
+
+      // Timeout while using OS system proxy with config.proxy === '' must emit proxy-connection wording
+      const timeoutDir = join(tempDir, 'sys-proxy-timeout');
+      await mkdir(timeoutDir);
+      const timeoutScript = join(timeoutDir, 'timeout-yt-dlp.mjs');
+      await writeFile(timeoutScript, `process.stderr.write('ERROR: [youtube] Unable to download webpage: Operation timed out\\n'); process.exit(1);`);
+      const timeoutExecutor = createDownloadExecutor({
+        ...binaries,
+        configStore: { read: async () => emptyConfig },
+        resolveSystemProxy: resolveOsProxy,
+        ytDlpPath: process.execPath,
+        ytDlpPrefixArgs: [timeoutScript]
+      } as never);
+      await expect(timeoutExecutor.run(stageInput({
+        workdir: timeoutDir,
+        stageId: 'probe',
+        state: { sourceUrl: probeUrl }
+      }))).rejects.toMatchObject({
+        code: 'network_unavailable',
+        message: expect.stringContaining('proxy connection')
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('downloads the queued draft source even if the URL changes before execution', async () => {
     const executor = createDownloadExecutor(await fakeBinaries());
     const workdir = join(tempDir, 'draft-preview');
@@ -1386,24 +1448,55 @@ describe('creator download executor', () => {
   });
 
   it('reports the yt-dlp timeout cause and safe public facts', async () => {
-    const binaries = await fakeBinaries({
-      failure: "ERROR: Unable to download API page: Connection to www.youtube.com timed out."
-    });
-    const workdir = join(tempDir, 'network-failure-work');
-    await mkdir(workdir, { recursive: true });
-    const executor = createDownloadExecutor(binaries);
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+      vi.stubEnv(key, '');
+    }
+    try {
+      const binaries = await fakeBinaries({
+        failure: "ERROR: Unable to download API page: Connection to www.youtube.com timed out."
+      });
+      const workdir = join(tempDir, 'network-failure-work');
+      await mkdir(workdir, { recursive: true });
 
-    await expect(executor.run(stageInput({
-      workdir,
-      stageId: 'probe',
-      state: {
-        sourceUrl: 'https://www.youtube.com/watch?v=demo'
-      }
-    }))).rejects.toMatchObject({
-      code: 'network_unavailable',
-      message: 'yt-dlp connection to the video platform timed out. Check the network or proxy settings.',
-      publicFacts: { kind: 'timeout', provider: 'yt-dlp' }
-    });
+      // With configured proxy -> emits proxy connection timeout wording
+      const proxiedExecutor = createDownloadExecutor({
+        ...binaries,
+        resolveSystemProxy: async () => undefined
+      });
+      await expect(proxiedExecutor.run(stageInput({
+        workdir,
+        stageId: 'probe',
+        state: {
+          sourceUrl: 'https://www.youtube.com/watch?v=demo'
+        }
+      }))).rejects.toMatchObject({
+        code: 'network_unavailable',
+        message: 'yt-dlp proxy connection to the video platform timed out. Check the network or proxy settings.',
+        publicFacts: { kind: 'timeout', provider: 'yt-dlp' }
+      });
+
+      // Without any proxy -> emits direct connection timeout wording
+      const directConfig = await binaries.configStore.read();
+      directConfig.proxy = '';
+      const directExecutor = createDownloadExecutor({
+        ...binaries,
+        configStore: { read: async () => directConfig },
+        resolveSystemProxy: async () => undefined
+      });
+      await expect(directExecutor.run(stageInput({
+        workdir,
+        stageId: 'probe',
+        state: {
+          sourceUrl: 'https://www.youtube.com/watch?v=demo'
+        }
+      }))).rejects.toMatchObject({
+        code: 'network_unavailable',
+        message: 'yt-dlp connection to the video platform timed out. Check the network or proxy settings.',
+        publicFacts: { kind: 'timeout', provider: 'yt-dlp' }
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('preserves a non-ASCII output filename split across stdout chunks', async () => {
